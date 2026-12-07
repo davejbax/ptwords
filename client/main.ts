@@ -12,6 +12,8 @@ interface Settings {
   nFields?: number;
   decks?: Named[];
   notetypes?: Named[];
+  /** The user picked a note type themselves; don't auto-switch it. */
+  ntPicked?: boolean;
 }
 interface Queued { fields: string[]; key: string; word: string; t: string }
 
@@ -200,6 +202,31 @@ async function flush() {
 addEventListener("online", flush);
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && flush());
 
+// Prefer Anki's stock "Basic (and reversed card)" so each word is tested both
+// ways (word → meaning and meaning → word); fall back to plain "Basic".
+const REVERSED = "Basic (and reversed card)";
+const preferredNotetype = (nts: Named[] = []) =>
+  nts.find((n) => n.name === REVERSED) ?? nts.find((n) => n.name === "Basic");
+
+/** Moves users still on the old "Basic" default over to the reversed note type. */
+async function upgradeNotetype() {
+  const cur = cfg.notetypes?.find((n) => n.id === cfg.notetype);
+  const want = preferredNotetype(cfg.notetypes);
+  if (cfg.ntPicked || !want || cur?.name !== "Basic" || want.id === cur.id) return;
+  const { fields } = await api(`/api/anki/fields?nt=${want.id}`);
+  cfg.notetype = want.id;
+  cfg.nFields = fields.length;
+  saveCfg();
+}
+
+const refreshInfo = () =>
+  api("/api/anki/info").then(async (r) => {
+    cfg.decks = r.decks;
+    cfg.notetypes = r.notetypes;
+    saveCfg();
+    await upgradeNotetype();
+  });
+
 // ---------- settings dialog ----------
 const opts = (xs: Named[] = [], sel?: string) =>
   xs.map((x) => `<option value="${x.id}"${x.id === sel ? " selected" : ""}>${esc(x.name)}</option>`).join("");
@@ -220,7 +247,7 @@ function renderCfg() {
     body.innerHTML = `<p>Logged in as <b>${esc(cfg.user ?? "")}</b></p>
 <label>Deck<select id="deck">${opts(cfg.decks, cfg.deck)}</select></label>
 <label>Note type<select id="nt">${opts(cfg.notetypes, cfg.notetype)}</select></label>
-<p class="hint">Word goes in the 1st field, meaning in the 2nd.</p>
+<p class="hint">Word goes in the 1st field, meaning in the 2nd. Use “${REVERSED}” to be tested in both directions.</p>
 <button id="out" class="sec">Log out</button>${pending}`;
   }
 }
@@ -239,13 +266,14 @@ dlg.addEventListener("submit", async (ev) => {
       method: "POST",
       body: JSON.stringify({ username: cfg.user, password: fd.get("p") }),
     });
-    const basic = (r.notetypes as Named[]).find((n) => n.name === "Basic");
+    const basic = preferredNotetype(r.notetypes);
     Object.assign(cfg, {
       session: r.session,
       decks: r.decks,
       notetypes: r.notetypes,
       deck: cfg.deck && r.decks.some((d: Named) => d.id === cfg.deck) ? cfg.deck : r.deck,
       notetype: basic?.id ?? r.notetype,
+      ntPicked: false,
     });
     cfg.nFields = basic ? (await api(`/api/anki/fields?nt=${basic.id}`)).fields.length : r.fields.length;
     saveCfg();
@@ -263,6 +291,7 @@ dlg.addEventListener("change", async (ev) => {
   if (t.id === "deck") cfg.deck = t.value;
   if (t.id === "nt") {
     cfg.notetype = t.value;
+    cfg.ntPicked = true;
     try { cfg.nFields = (await api(`/api/anki/fields?nt=${t.value}`)).fields.length; } catch (e) { toast((e as Error).message); }
   }
   saveCfg();
@@ -281,13 +310,14 @@ $("#gear").addEventListener("click", () => {
   dlg.showModal();
   // refresh deck list in the background
   if (cfg.session && navigator.onLine) {
-    api("/api/anki/info").then((r) => { cfg.decks = r.decks; cfg.notetypes = r.notetypes; saveCfg(); if (dlg.open) renderCfg(); },
-      () => dlg.open && renderCfg());
+    refreshInfo().then(() => dlg.open && renderCfg(), () => dlg.open && renderCfg());
   }
 });
 
 // ---------- boot ----------
 badge();
 initDict();
-flush();
+// switch existing users to the reversed note type before syncing anything queued
+if (cfg.session && navigator.onLine) refreshInfo().catch(() => {}).finally(flush);
+else flush();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
